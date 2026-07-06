@@ -35,6 +35,7 @@ raw fan-out directly.
   first.
 
 Most of what I asked was informational (what does this do, why does it behave this way) rather than "write my fix for me," and I verified conclusions by running real tests or hitting the live app rather than trusting explanations at face value — which is what caught the incorrect Issue #3 hypothesis before it was written in the final writeup.
+![Git Oneline](./Screenshot%202026-07-05%20at%209.04.02 PM.png)
 
 ## App Structure
 
