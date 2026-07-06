@@ -309,3 +309,158 @@ count) and asserts search returns exactly one result.
 
 ### Note
 The `outerjoin` to `song_tags` does cause row fan-out at the SQL level, but because `search_songs()` selects the full `Song` entity via SQLAlchemy's ORM `Query` interface, the ORM automatically deduplicates rows by primary key before returning results. This is standard SQLAlchemy ORM behavior, not something specific to the SQLite version. It's the reason the join-based hypothesis was disproven: the join fans out, but the ORM layer silently collapses it back down.
+
+## Bug #4: No notification when a friend rates your song
+
+### Summary
+Users receive a notification when a friend adds their shared song to a
+playlist, but not when a friend rates it. The root cause is architectural,
+not a missing line of code copy-pasted incorrectly — `rate_song()` has no
+single, unambiguous "this is a new event" moment the way `add_to_playlist()`
+does, because rating a song is an upsert (create-or-update), not a
+guaranteed one-time action.
+
+### How I Reproduced It
+I compared the working notification pattern (`add_to_playlist`) against the
+rating logic (`rate_song`) line by line, per the investigation prompt's
+hint that the bug is architectural.
+
+`add_to_playlist` has a clean trigger point — the notification fires
+immediately after the song is added to the playlist, unconditionally (aside
+from checking the sharer isn't the same as the adder):
+
+```python
+if song not in playlist.songs:
+    playlist.songs.append(song)
+    db.session.commit()
+
+if song.shared_by != added_by_user_id:
+    create_notification(
+        user_id=song.shared_by,
+        notification_type="song_added_to_playlist",
+        body=f"{adder.username} added your song '{song.title}' to the playlist '{playlist.name}'.",
+    )
+```
+
+`rate_song`, by contrast, branches on whether a `Rating` already exists for
+that user/song pair:
+
+```python
+existing = db.session.query(Rating).filter_by(
+    user_id=user_id, song_id=song_id
+).first()
+
+if existing:
+    existing.score = score
+    rating = existing
+else:
+    rating = Rating(user_id=user_id, song_id=song_id, score=score)
+    db.session.add(rating)
+```
+
+There is no `create_notification(...)` call anywhere in this function — not
+missing from one branch, but entirely absent. I confirmed this by writing
+two tests against a self-contained in-memory DB fixture, mirroring the
+existing `seed_playlist`/`app` fixture pattern used elsewhere in the test
+suite:
+
+```python
+def test_first_time_rating_creates_notification(app, seed_song_and_users):
+    with app.app_context():
+        sharer = seed_song_and_users["sharer"]
+        rater = seed_song_and_users["rater"]
+        song = seed_song_and_users["song"]
+
+        notif_count_before = db.session.query(Notification).filter_by(
+            user_id=sharer.id
+        ).count()
+
+        rate_song(user_id=rater.id, song_id=song.id, score=5)
+
+        notif_count_after = db.session.query(Notification).filter_by(
+            user_id=sharer.id
+        ).count()
+
+        assert notif_count_after == notif_count_before + 1
+
+
+def test_updating_existing_rating_does_not_create_duplicate_notification(app, seed_song_and_users):
+    with app.app_context():
+        sharer = seed_song_and_users["sharer"]
+        rater = seed_song_and_users["rater"]
+        song = seed_song_and_users["song"]
+
+        rate_song(user_id=rater.id, song_id=song.id, score=3)
+
+        notif_count_after_first = db.session.query(Notification).filter_by(
+            user_id=sharer.id
+        ).count()
+
+        rate_song(user_id=rater.id, song_id=song.id, score=5)
+
+        notif_count_after_update = db.session.query(Notification).filter_by(
+            user_id=sharer.id
+        ).count()
+
+        assert notif_count_after_update == notif_count_after_first
+```
+
+**Result against the unmodified code:**
+```
+bug_recreation.py::test_first_time_rating_creates_notification FAILED
+bug_recreation.py::test_updating_existing_rating_does_not_create_duplicate_notification PASSED
+FAILED bug_recreation.py::test_first_time_rating_creates_notification
+```
+The first test failed as expected — no notification was created on a first
+rating (`0 == 0 + 1`). The second test passed, but not meaningfully: both
+counts were `0`, since no notification is ever created in either branch.
+This test only becomes a real check once the fix is applied — before that,
+it passes for the trivial reason that nothing happens at all, not because
+the "no duplicate notification" behavior is actually correct.
+
+### Root Cause
+`add_to_playlist` represents a genuinely one-shot event — a song is either
+newly added to a playlist or it isn't, so there's exactly one natural place
+to fire a notification. `rate_song` conflates two different events (first
+rating vs. updating an existing rating) into the same function via an
+upsert pattern (`if existing: ... else: ...`), with no notification call in
+either branch. This isn't a missing line that can simply be copy-pasted
+from the playlist pattern — naively adding the notification call outside
+the `if/else` would fire it on every rating change, including repeated
+updates to the same rating, which doesn't match the "notify on a new event"
+semantics the playlist pattern establishes.
+
+### Fix
+Added the `create_notification` call inside the `else` branch only — the
+branch that runs exclusively when a `Rating` is being created for the first
+time — so the notification fires once per genuinely new rating event,
+mirroring the "new event" semantics of `add_to_playlist`:
+
+```python
+if existing:
+    existing.score = score
+    rating = existing
+else:
+    rating = Rating(user_id=user_id, song_id=song_id, score=score)
+    db.session.add(rating)
+
+    if song.shared_by != user_id:
+        create_notification(
+            user_id=song.shared_by,
+            notification_type="song_rated",
+            body=f"{rater.username} rated your song '{song.title}' {score}/5.",
+        )
+
+db.session.commit()
+```
+
+### Verification
+Re-ran both tests against the patched code:
+```
+bug_recreation.py::test_first_time_rating_creates_notification PASSED      [ 50%]
+bug_recreation.py::test_updating_existing_rating_does_not_create_duplicate_notification PASSED [100%]
+```
+Both now pass meaningfully: the first test confirms a notification is
+created on the initial rating (count goes from 0 → 1), and the second
+confirms that updating the same rating does not create an additional
+notification (count stays at 1 rather than incrementing again).
