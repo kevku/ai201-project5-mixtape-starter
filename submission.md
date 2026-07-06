@@ -1,4 +1,41 @@
 # MixTape
+## AI Tool Usage
+
+I used AI (Claude) mainly for three things: writing reproduction test cases,
+understanding unfamiliar SQL/ORM behavior, and structuring my writeups once
+I'd already identified the suspect code myself.
+
+**Reproduction test cases:** After forming my own hypothesis for each bug, I
+asked AI to help translate it into a pytest test matching my project's
+existing fixture conventions (`app`/`seed_playlist` pattern, in-memory
+SQLite, frozen `now` values). This saved time on fixture boilerplate for
+Issues #1, #2, and #4.
+
+**Understanding SQL/ORM behavior:** For Issue #3, I suspected the `outerjoin`
+to `song_tags` was causing row fan-out (one row per tag). AI explained that
+SQLAlchemy's ORM automatically deduplicates full-entity query results by
+primary key, which is why the join fans out at the SQL level but never
+surfaces as duplicates through `db.session.query(Song).all()`. I verified
+this myself by re-running the same join selecting individual columns
+instead of the full entity, which bypassed the deduplication and showed the
+raw fan-out directly.
+
+**Where I had to verify or correct course:**
+- **Issue #3:** The join-fan-out theory was AI's first suggestion too,
+  based on hints in the seed data and an existing test's comment — and it
+  was wrong. Neither of us caught this until I tested it against the live
+  API and got `count: 1`. The real root cause (no uniqueness check on
+  `Song` title/artist) only surfaced after I manually inserted a duplicate
+  and reproduced it myself.
+- **Issue #4:** AI's first instinct was to suggest copying the notification
+  call directly from `add_to_playlist`. The assignment's hint
+  ("architectural, not a typo") pushed us to diff the two functions line by
+  line instead, which revealed `rate_song` is an upsert — a naive copy
+  would've fired the notification on every rating update, not just the
+  first.
+
+Most of what I asked was informational (what does this do, why does it behave this way) rather than "write my fix for me," and I verified conclusions by running real tests or hitting the live app rather than trusting explanations at face value — which is what caught the incorrect Issue #3 hypothesis before it was written in the final writeup.
+
 ## App Structure
 
 ```
