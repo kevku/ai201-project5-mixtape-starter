@@ -146,3 +146,69 @@ Reran the same reproduction script against the patched function. The
 assertion `user.listening_streak == 6` passed. Kept the script as a
 permanent regression test (`tests/test_streak.py`) to guard against this
 condition being reintroduced.
+
+## Bug #2: "Friends Listening Now" shows people from yesterday
+
+### Summary
+The "Friends Listening Now" feed is meant to show friends who are currently
+(or very recently) listening to something. Instead, it surfaces listening
+events from up to 24 hours ago, so friends who listened yesterday appear as
+if they're listening right now.
+
+### How I Reproduced It
+I investigated the feed service and found the query that powers this
+endpoint, which filters `ListeningEvent` rows using:
+
+```python
+cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD
+```
+
+where:
+
+```python
+RECENT_THRESHOLD = timedelta(hours=24)
+```
+
+This means any event within the last full day passes the `listened_at >=
+cutoff` filter, regardless of how "recent" it actually is.
+
+To confirm this against real data, I ran `seed_data.py` to populate the
+database — which seeds several `ListeningEvent` rows deliberately at offsets
+like `now - timedelta(hours=18)` to represent "older" activity — then started
+the Flask server and hit the live endpoint for a seeded user Nova:
+```GET http://127.0.0.1:5000/feed/b990cbe8-2d84-46c7-8aa8-e2577f2d2d0f/listening-now```
+![Result](./Screenshot%202026-07-05%20at%206.44.28 PM.png)
+**Expected result:** the response should only include friends who listened
+within a genuinely "now" window (e.g. the last 30 minutes).
+
+**Actual result:** the response included a friend's listening event
+timestamped from the previous calendar day — clearly outside any reasonable
+definition of "now" — because it fell within the 24-hour `RECENT_THRESHOLD`
+window.
+
+This confirmed the bug requires a specific data condition to reproduce: a
+friend must have a `ListeningEvent` that is old enough to feel like "yesterday"
+to a user, but still numerically within 24 hours of the current time (e.g.
+12–23 hours ago). The seed data already creates this condition intentionally,
+which made it straightforward to trigger without manually inserting rows.
+
+### Root Cause
+`RECENT_THRESHOLD` is set to `timedelta(hours=24)`, which is far too wide for
+a feature intended to represent live/real-time activity. Any event up to 24
+hours old passes the recency filter, so a friend who listened once, nearly a
+full day ago, is indistinguishable from a friend listening in the last few
+minutes.
+
+### Fix
+Reduce `RECENT_THRESHOLD` to a value that actually reflects "now" (e.g. 30
+minutes), so only genuinely recent listening activity appears in the feed:
+
+```python
+RECENT_THRESHOLD = timedelta(minutes=30)
+```
+
+### Verification
+Re-ran the same reproduction steps (seeded DB + live endpoint call) after
+updating the constant. The friend's 18-hour-old event no longer appeared in
+the `/feed/<user_id>/listening-now` response, while events seeded within the
+last 10–15 minutes still appeared correctly.
