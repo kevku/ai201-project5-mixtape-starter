@@ -212,3 +212,100 @@ Re-ran the same reproduction steps (seeded DB + live endpoint call) after
 updating the constant. The friend's 18-hour-old event no longer appeared in
 the `/feed/<user_id>/listening-now` response, while events seeded within the
 last 10–15 minutes still appeared correctly.
+
+## Bug #3: The same song shows up twice in search
+
+### Summary
+Songs with duplicate `title`/`artist` values appear multiple times in search
+results. Initial investigation suspected the query in `search_service.py`,
+but the actual root cause lies upstream, in whatever logic creates `Song`
+rows — there is no check preventing the same song from being inserted more
+than once.
+
+### How I Reproduced It
+I first investigated `search_songs()` in `search_service.py`:
+
+```python
+results = (
+    db.session.query(Song)
+    .outerjoin(song_tags, Song.id == song_tags.c.song_id)
+    .filter(
+        db.or_(
+            Song.title.ilike(f"%{query}%"),
+            Song.artist.ilike(f"%{query}%"),
+        )
+    )
+    .all()
+)
+```
+
+Given the seed data's own comment — *"Songs with 3+ tags — these are the
+ones that expose Issue #3"* — I initially hypothesized that the `outerjoin`
+to the `song_tags` association table was fanning out one row per matching
+tag (i.e., a song with 3 tags producing 3 joined rows, since there's no
+`.distinct()` or `.group_by()`). This matched an existing test's inline
+comment (`# Should be 1, bug causes it to be 3`).
+
+I tested this against the running app by hitting the live search endpoint
+for two of the seeded 3-tag songs:
+```
+GET /search?q=Crown
+GET /search?q=Harlem
+```
+Both returned `"count": 1`, with all tags correctly nested under a single
+result. This disproved the join-fan-out theory — the query's join/dedup
+behavior is actually correct.
+
+I then tested an alternative theory: that duplicate **rows** in the `Song`
+table (not duplicate joined rows) were the actual cause. I confirmed that
+no song in `seed_data.py` shares a title/artist with another, so this
+condition isn't present by default — I had to construct it manually. I
+wrote a standalone script to insert a second `Song` row with the same
+`title`, `artist`, `genre`, and tags as an existing seeded song
+("Crown Heights Anthem"), then re-queried the search endpoint:
+```
+GET /search?q=Crown
+```
+This returned `"count": 2`, with two entries sharing identical
+title/artist/genre/tags but **different `id` and `shared_at` values** —
+confirming these are two genuinely distinct `Song` rows, not an artifact
+of the join.
+
+### Root Cause
+The duplication is not a query bug. `search_songs()` correctly returns one
+row per matching `Song` record. The actual problem is that nothing in the
+codebase prevents two separate `Song` rows from being created with
+identical `title`/`artist` — there is no uniqueness constraint on the
+`Song` model, and (pending confirmation) the "share/add song" logic
+appears to insert unconditionally without checking for an existing
+matching song first.
+
+**Condition that triggers the duplicate:** a song with a given title/artist
+must be added more than once — e.g. duplicate/retried request of adding a song. This is a data-history condition, not a deterministic input to
+search, which is why the bug appears "inconsistent" — most seeded songs are
+shared only once and never trigger it.
+
+**Note on the existing test:** `test_search_no_duplicates_multi_tag_song`
+never failed because it was written under the join-fan-out hypothesis,
+which this investigation disproved. It does not construct the actual
+triggering condition (a duplicate `Song` row), so it cannot catch this bug
+as currently written.
+
+### Fix
+*(Pending: locate the "share/add song" function.)* The fix should include:
+1. A check before inserting a new `Song` — query for an existing row with
+   matching `title`/`artist` (case-insensitive) and reuse or reject the
+   duplicate instead of inserting unconditionally.
+2. A `UniqueConstraint` on `(title, artist)` at the model/DB level, so
+   duplicates are prevented even under concurrent/racing requests that an
+   application-level check alone could miss.
+
+### Verification
+*(Pending fix.)* Once implemented: re-run the manual reproduction (insert
+attempt for a duplicate title/artist) and confirm it's rejected or merged
+rather than creating a second row. Add/update a test that actually
+constructs two `Song` rows with matching title/artist (not relying on tag
+count) and asserts search returns exactly one result.
+
+### Note
+The `outerjoin` to `song_tags` does cause row fan-out at the SQL level, but because `search_songs()` selects the full `Song` entity via SQLAlchemy's ORM `Query` interface, the ORM automatically deduplicates rows by primary key before returning results. This is standard SQLAlchemy ORM behavior, not something specific to the SQLite version. It's the reason the join-based hypothesis was disproven: the join fans out, but the ORM layer silently collapses it back down.
