@@ -464,3 +464,68 @@ Both now pass meaningfully: the first test confirms a notification is
 created on the initial rating (count goes from 0 → 1), and the second
 confirms that updating the same rating does not create an additional
 notification (count stays at 1 rather than incrementing again).
+
+## Bug #5: The last song in a playlist never shows up
+
+### Summary
+`get_playlist_songs()` always omits the last song in a playlist, regardless
+of playlist size or content. The function's own docstring states "This
+function returns all songs in the playlist," directly contradicting its
+actual behavior.
+
+### How I Reproduced It
+The existing test suite already reproduces this bug without modification.
+Running the pre-existing tests against the unmodified code:
+
+```python
+def test_playlist_returns_all_songs(app, seed_playlist):
+    with app.app_context():
+        playlist_id = seed_playlist["playlist"].id
+        songs = get_playlist_songs(playlist_id)
+        assert len(songs) == 5  # Bug causes this to return 4
+```
+
+fails with `assert 4 == 5`, and `test_playlist_returns_songs_in_order` fails
+similarly, missing `"Track 5"` from the returned titles — in a 5-song
+seeded playlist, exactly one song (the last, by position) is missing in
+both cases.
+
+Reading `get_playlist_songs()` directly confirmed the cause:
+
+```python
+songs = (
+    db.session.query(Song)
+    .join(playlist_entries, Song.id == playlist_entries.c.song_id)
+    .filter(playlist_entries.c.playlist_id == playlist_id)
+    .order_by(asc(playlist_entries.c.position))
+    .all()
+)
+
+return [song.to_dict() for song in songs[:-1]]
+```
+
+The query itself is correct — songs are properly ordered ascending by
+`position`. The bug is isolated to the return statement: `songs[:-1]`
+slices off the final element of the list unconditionally, regardless of
+playlist length, so the last song by position is always dropped.
+
+### Root Cause
+`songs[:-1]` is an incorrect slice on the final return line. There is no
+data condition or edge case involved — unlike Issues #1–#4, this bug fires
+identically on every call, for every playlist, regardless of size, order,
+or content. The function's own docstring ("This function returns all songs
+in the playlist") confirms the slice is unintentional, not a deliberate
+exclusion of some sentinel or placeholder entry.
+
+### Fix
+Removed the slice so all songs are returned:
+
+```python
+return [song.to_dict() for song in songs]
+```
+
+### Verification
+Re-ran the existing test suite against the patched function:
+- `test_playlist_returns_all_songs` — passes (`len(songs) == 5`)
+- `test_playlist_returns_songs_in_order` — passes (all 5 titles present, in order)
+- `test_empty_playlist_returns_empty_list` — still passes (unaffected by the fix)
