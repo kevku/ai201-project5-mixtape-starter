@@ -4,6 +4,7 @@ __pycache__/
 *.pyo
 *.pyd
 *.pyc
+bug_recreation.py
 
 # Virtual environment
 .venv/
